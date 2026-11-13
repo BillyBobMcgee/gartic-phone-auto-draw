@@ -3,6 +3,7 @@
   "name": "Auto Draw for Gartic Phone",
   "version": "2.0.0",
   "description": "Auto draw any image or GIF in Gartic Phone. Pixel art, sketch, doodle and more.",
+  "homepage_url": "https://github.com/BillyBobMcgee/gartic-phone-auto-draw",
   "minimum_chrome_version": "111",
   "content_scripts": [
     {

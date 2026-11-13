@@ -106,6 +106,10 @@
           </div>
           <button class="go"><i></i><span>Draw</span></button>
           <div class="msg"></div>
+          <div class="links">
+            <a href="https://github.com/BillyBobMcgee/gartic-phone-auto-draw" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://chromewebstore.google.com/detail/jgkbbknnbdmoahkgnjohoflmdogmjedl" target="_blank" rel="noopener">Chrome Extension</a>
+          </div>
         </div>
       </div>`
     document.body.append(host)
@@ -1212,12 +1216,13 @@
     .opts { display: grid; grid-template-columns: 48px 1fr; gap: 6px 8px; align-items: center; margin-bottom: 12px; }
     .seg { display: flex; }
     .wide { grid-column: 1 / -1; }
-    .seg button {
+    .seg button, .links a {
       all: unset; flex: 1; padding: 3px 0; text-align: center; font-size: 12px;
       border: 1.5px solid #1f1d1b; margin-left: -1.5px; cursor: pointer;
     }
-    .seg button:first-child { margin-left: 0; }
-    .seg button:hover { background: #ebe4d5; }
+    .seg button:first-child, .links a:first-child { margin-left: 0; }
+    .seg button:hover, .links a:hover { background: #ebe4d5; }
+    .links { display: flex; margin-top: 10px; }
     .seg button.on { background: #1f1d1b; color: #fffdf6; }
     .busy .seg { opacity: .45; pointer-events: none; }
     .panel:not([data-style=exact]) [data-key=colors],
