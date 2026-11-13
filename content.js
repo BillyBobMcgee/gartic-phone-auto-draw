@@ -421,7 +421,7 @@
     if (!socket || socket.readyState !== 1) return say('Not connected to the game, try reloading')
 
     // strokes go into the game's own list too, so it shows them like ones you drew and
-    // unlocks Done. if that list ever moves, paint over the canvas like 1.0 did
+    // unlocks Done. if that list ever moves, paint over the canvas like V1 did
     const game = props(canvas, 'setData')
     if (!game && doneLocked() && !warned) {
       warned = true

@@ -3,7 +3,7 @@
 - Image search from the prompt you got (needs a search API, bigger job)
 - Over: also leave out a plain white background, right now it only skips transparent parts and the space around the image
 
-# Done in 1.1.0
+# Done in V2
 
 - Styles: Sketch, Doodle, Outline, Pixel, next to Exact
 - Slow, spreads the drawing over the round
