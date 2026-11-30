@@ -1,0 +1,2 @@
+dist/*
+!dist/gartic-phone-auto-draw.user.js

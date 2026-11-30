@@ -1,16 +1,30 @@
 {
   "manifest_version": 3,
   "name": "Auto Draw for Gartic Phone",
-  "version": "2.0.0",
-  "description": "Auto draw any image or GIF in Gartic Phone. Pixel art, sketch, doodle and more.",
+  "version": "3.0.0",
+  "description": "Auto draw any image, GIF or video in Gartic Phone. Image search, Animation mode, pixel art, sketch and more.",
   "homepage_url": "https://github.com/BillyBobMcgee/gartic-phone-auto-draw",
   "minimum_chrome_version": "111",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "https://tenor.com/*",
+    "https://*.tenor.com/*",
+    "https://giphy.com/*",
+    "https://*.giphy.com/*"
+  ],
   "content_scripts": [
     {
       "matches": ["https://garticphone.com/*"],
       "js": ["content.js"],
       "run_at": "document_start",
       "world": "MAIN"
+    },
+    {
+      "matches": ["https://garticphone.com/*"],
+      "js": ["relay.js"],
+      "run_at": "document_start"
     }
   ],
   "icons": {

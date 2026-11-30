@@ -1,7 +1,26 @@
 # Next update
 
-- Image search from the prompt you got (needs a search API, bigger job)
-- Over: also leave out a plain white background, right now it only skips transparent parts and the space around the image
+- GIF search (Giphy / Tenor need an API key)
+- Remember the last image between rounds
+- Memory mode: redraw the drawing you were shown exactly (check in a live game)
+- Faster sending that backs off when packets get dropped (check in a live game)
+- A queue of pictures, one per turn
+
+# Done in V3
+
+- Image search, prefilled with the prompt you got
+- Prompt: searches the prompt and draws the top picture by itself
+- Text and emoji
+- Undo what it drew this turn
+- Background turn in Animation: skip, same picture, or one you pick
+- Paste or drop image links, and images dragged from other tabs
+- GIFs fixed for Animation: the frame comes from the turn number, so skipped turns don't knock it out of step, and the whole GIF fits the animation. Background turn is left alone
+- Videos (mp4, webm), animated WebP and PNG
+- Pause and resume
+- Cut bg
+- New panel, smaller, settings behind the gear
+- Hotkeys
+- Greasy Fork userscript, built from the same code
 
 # Done in V2
 

@@ -18,7 +18,8 @@
   const WEAK = 90 // edges fainter than this are left out
   const GAP = 150 // ms between packets, the server starts dropping them past ~8 a second
   const MAX_RECTS = 10000
-  const PREVIEW = 456
+  const PREVIEW = 440
+  const SEARCH = 'https://api.openverse.org/v1/images/' // free, no key, sends CORS headers
 
   let socket = null
   let turn = 0
@@ -57,25 +58,53 @@
     return nativeSend.call(this, data)
   }
 
-  const state = { style: 'exact', detail: 'mid', colors: '32', fit: 'fit', folded: false, ...load() }
+  const state = { style: 'exact', detail: 'mid', colors: '32', fit: 'fit', timing: 'spread', bgturn: 'skip', folded: false, dark: false, ...load() }
   let host, root, panel
-  let image = null
-  let imageId = 0
+  let source = null // the picture as loaded, or the gif frame on show
+  let image = null // what gets drawn: source, with the background cut out when that's on
+  let pictureId = 0 // bumps on a new picture only, not on gif frames
   let gif = null
+  let switching = false // a gif frame is being decoded
   let view = { zoom: 1, x: 0, y: 0 }
   let current = null
   let drawing = false
+  let undoing = false
+  let total = 0 // steps in the drawing on the go
+  let done = null // what got drawn this turn, so it can be taken back: { turn, ids }
+  let bgPic = null // picked for the background turn of Animation games
+  let fetching = false // looking up the prompt
+  let found = null // turn the prompt's picture was found for
+  let paused = false
+  let at = 0 // step being drawn
   let warned = false
   let autoKey = ''
   let planTimer
+  const search = { q: '', page: 0, auto: '' }
+  let promptTurn = null
 
   const $ = s => root.querySelector(s)
   const sleep = ms => new Promise(r => setTimeout(r, ms))
   const say = text => { $('.msg').textContent = text }
   const gameCanvas = () => document.querySelector('.drawingContainer canvas')
+  // the drawing screen's react props: turnNum, turnMax, animate, bgMode, previous...
+  const screen = canvas => props(canvas, 'bgMode')
   const doneLocked = () => {
     const done = document.querySelector('.bottom .content-button button')
     return !!done && done.disabled
+  }
+
+  const REPO = 'https://github.com/BillyBobMcgee/gartic-phone-auto-draw'
+  const STORE = 'https://chromewebstore.google.com/detail/jgkbbknnbdmoahkgnjohoflmdogmjedl'
+  const ICON = {
+    sun: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    moon: '<svg viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>',
+    min: '<svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>',
+    open: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+    search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg>',
+    x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    text: '<svg viewBox="0 0 24 24"><path d="M4 7V5h12v2M10 5v14M7 19h6M15 13v-2h6v2M18 11v8M16.5 19h3"/></svg>',
+    undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>',
+    pic: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m3 18 5-5 4 4 3-3 6 6"/></svg>'
   }
 
   function mount() {
@@ -83,41 +112,72 @@
     root = host.attachShadow({ mode: 'open' })
     root.innerHTML = `<style>${CSS}</style>
       <div class="panel">
-        <div class="bar"><b>Auto draw</b><button class="fold" title="Minimize"></button></div>
+        <div class="bar">
+          <b><mark>Auto</mark>Draw</b>
+          <span class="ver">V3</span>
+          <button class="mini">Draw</button>
+          <button class="icon theme"></button>
+          <button class="icon fold" title="Hide (Alt+H)"></button>
+        </div>
         <div class="body">
-          <label class="drop">
-            <input type="file" accept="image/*" hidden>
-            <canvas></canvas>
-            <span>Drop, paste or <u>pick</u> an image</span>
-          </label>
-          <div class="info"><span></span><div class="frames"><button data-step="-1">‹</button><b></b><button data-step="1">›</button></div></div>
-          <div class="opts">
-            ${option('style', '', [['exact', 'Exact'], ['pixel', 'Pixel'], ['sketch', 'Sketch'], ['doodle', 'Doodle'], ['outline', 'Outline']])}
-            ${option('detail', 'Detail', [['low', 'Low'], ['mid', 'Mid'], ['high', 'High'], ['max', 'Max']])}
-            ${option('colors', 'Colors', [['game', 'Game'], ['16', '16'], ['32', '32'], ['64', '64']])}
-            ${option('fit', 'Fit', [['fit', 'Fit'], ['fill', 'Fill'], ['stretch', 'Stretch']])}
-            <span>More</span>
-            <div class="seg">
-              <button data-flag="slow" title="Take most of the round instead of a few seconds">Slow</button>
-              <button data-flag="dither" title="Smoother gradients, for Exact and Pixel">Dither</button>
-              <button data-flag="over" title="Only paint where the picture is, keep what's already drawn">Over</button>
-              <button data-flag="auto" title="Draw by itself on your turn">Auto</button>
+          <div class="stage">
+            <label class="drop" title="Drop, paste or click">
+              <input type="file" accept="image/*,video/*" hidden>
+              <canvas></canvas>
+              <span>${ICON.pic}Drop / Paste / Click</span>
+            </label>
+            <button class="icon clear" title="Remove">${ICON.x}</button>
+            <div class="frames" title="Frame (Alt+, Alt+.)"><button data-step="-1">‹</button><b></b><button data-step="1">›</button></div>
+            <div class="info"></div>
+          </div>
+          <form class="find">
+            <input placeholder="Search, type, or paste a link" spellcheck="false" autocomplete="off">
+            <button type="button" class="icon text" title="Draw this text or emoji">${ICON.text}</button>
+            <button class="icon" title="Search">${ICON.search}</button>
+          </form>
+          <div class="results"></div>
+          ${option('style', '', [['exact', 'Exact'], ['pixel', 'Pixel'], ['sketch', 'Sketch'], ['doodle', 'Doodle'], ['outline', 'Line']])}
+          <div class="row">
+            <div class="seg bars" data-key="detail" title="Detail">
+              <button data-value="low"><i></i></button><button data-value="mid"><i></i></button><button data-value="high"><i></i></button><button data-value="max"><i></i></button>
+            </div>
+            <div class="seg flags">
+              <button data-flag="slow" title="Take most of the round">Slow</button>
+              <button data-flag="over" title="Only paint where the picture is">Over</button>
+              <button data-flag="auto" title="Draw when your turn starts">Auto</button>
+              <button data-flag="ask" title="Search the prompt you got and use the top picture">Prompt</button>
             </div>
           </div>
-          <button class="go"><i></i><span>Draw</span></button>
+          <div class="more">
+            ${option('colors', 'Colors', [['game', 'Game'], ['16', '16'], ['32', '32'], ['64', '64']])}
+            ${option('fit', 'Fit', [['fit', 'Fit'], ['fill', 'Fill'], ['stretch', 'Stretch']])}
+            ${option('timing', 'Frames', [['spread', 'Spread'], ['frame', '1 / Turn']])}
+            ${option('bgturn', 'BG', [['skip', 'Skip'], ['same', 'Same'], ['pick', 'Pick']])}
+            <input class="bgfile" type="file" accept="image/*" hidden>
+            <span></span>
+            <div class="seg flags">
+              <button data-flag="dither" title="Smoother gradients (exact, pixel)">Dither</button>
+              <button data-flag="cut" title="Remove a plain background">Cut BG</button>
+            </div>
+          </div>
+          <div class="act">
+            <button class="go"><span>Draw</span><i></i></button>
+            <button class="icon undo" title="Take it back (Alt+Z)">${ICON.undo}</button>
+            <button class="icon stop" title="Stop">${ICON.x}</button>
+          </div>
           <div class="msg"></div>
           <div class="links">
-            <a href="https://github.com/BillyBobMcgee/gartic-phone-auto-draw" target="_blank" rel="noopener">GitHub</a>
-            <a href="https://chromewebstore.google.com/detail/jgkbbknnbdmoahkgnjohoflmdogmjedl" target="_blank" rel="noopener">Chrome Extension</a>
+            <a href="${REPO}" target="_blank" rel="noopener">GitHub</a>
+            <a href="${STORE}" target="_blank" rel="noopener">Chrome Extension</a>
           </div>
         </div>
       </div>`
     document.body.append(host)
     panel = $('.panel')
 
-    const input = $('input')
+    const input = $('.drop input')
     input.onchange = () => {
-      useFile(input.files[0])
+      useBlob(input.files[0])
       input.value = ''
     }
 
@@ -130,7 +190,11 @@
     drop.ondrop = e => {
       e.preventDefault()
       drop.classList.remove('over')
-      useFile(e.dataTransfer.files[0])
+      const file = [...e.dataTransfer.files].find(f => /^(image|video)\//.test(f.type))
+      if (file) return useBlob(file)
+      // an image dragged out of another tab comes as a link
+      const url = (e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain')).split('\n')[0].trim()
+      if (isUrl(url)) loadUrl(url)
     }
 
     // drag the preview to move the image, scroll to resize it. a plain click still opens the picker
@@ -167,47 +231,109 @@
       rough()
       replan()
     }, { passive: false })
+    drop.ondblclick = e => {
+      if (!image || drawing) return
+      e.preventDefault()
+      view = { zoom: 1, x: 0, y: 0 }
+      replan()
+    }
+
+    $('.clear').onclick = () => {
+      if (drawing) return
+      if (gif) gif.close()
+      gif = source = image = current = null
+      panel.classList.remove('has')
+      refresh()
+      say('')
+    }
 
     window.addEventListener('paste', e => {
-      if (e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]')) return
-      const file = [...e.clipboardData.files].find(f => f.type.startsWith('image/'))
-      if (file) useFile(file)
+      const target = e.composedPath()[0]
+      if (target && target.closest && target.closest('input, textarea, [contenteditable="true"]')) return
+      const file = [...e.clipboardData.files].find(f => /^(image|video)\//.test(f.type))
+      if (file) return useBlob(file)
+      const text = e.clipboardData.getData('text').trim()
+      if (isUrl(text)) loadUrl(text)
     })
+
+    const box = $('.find input')
+    $('.find').onsubmit = e => {
+      e.preventDefault()
+      const q = box.value.trim()
+      if (!q) return box.focus()
+      if (isUrl(q)) return loadUrl(q)
+      runSearch(q)
+    }
+    box.onkeydown = e => {
+      e.stopPropagation() // keep the game's own shortcuts out of the search box
+      if (e.key === 'Escape') closeResults()
+    }
+    box.onkeyup = box.onkeypress = e => e.stopPropagation()
+    $('.find .text').onclick = () => {
+      const text = box.value.trim()
+      if (!text) return box.focus()
+      if (!drawing) textPicture(text).then(bmp => usePicture(bmp, null))
+    }
+    $('.results').onclick = e => {
+      if (e.target.closest('.close')) return closeResults()
+      const b = e.target.closest('[data-src]')
+      if (!b || drawing) return
+      root.querySelectorAll('.results .on').forEach(x => x.classList.remove('on'))
+      b.classList.add('on')
+      loadUrl(b.dataset.src)
+    }
 
     root.querySelectorAll('.seg').forEach(seg => {
       seg.onclick = e => {
         const b = e.target.closest('button')
         if (!b || drawing) return
-        if (b.dataset.flag) state[b.dataset.flag] = !state[b.dataset.flag]
-        else state[seg.dataset.key] = b.dataset.value
-        if (seg.dataset.key === 'fit') view = { zoom: 1, x: 0, y: 0 }
+        const key = b.dataset.flag || seg.dataset.key
+        if (b.dataset.flag) state[key] = !state[key]
+        else state[key] = b.dataset.value
+        if (key === 'bgturn' && b.dataset.value === 'pick') $('.bgfile').click()
+        if (key === 'fit') view = { zoom: 1, x: 0, y: 0 }
+        if (key === 'timing' && gif) gif.synced = null
         save()
         refresh()
-        replan()
+        if (key === 'cut') process()
+        else replan()
       }
     })
 
-    $('.frames').onclick = async e => {
-      const step = Number(e.target.dataset.step)
-      if (!step || !gif || drawing) return
-      await showFrame((gif.at + step + gif.count) % gif.count)
-      replan()
-    }
-
-    $('.fold').onclick = () => {
-      state.folded = !state.folded
-      save()
+    $('.frames').onclick = e => step(Number(e.target.dataset.step))
+    $('.bgfile').onchange = async e => {
+      const file = e.target.files[0]
+      e.target.value = ''
+      try {
+        if (file) bgPic = await createImageBitmap(file)
+      } catch {
+        say("Can't read that")
+      }
       refresh()
     }
 
-    $('.go').onclick = () => {
-      if (drawing) drawing = false
-      else draw()
+    $('.theme').onclick = () => {
+      state.dark = !state.dark
+      save()
+      refresh()
     }
+    $('.fold').onclick = fold
+    $('.go').onclick = $('.mini').onclick = toggle
+    $('.stop').onclick = () => { drawing = false }
+    $('.undo').onclick = undo
+
+    window.addEventListener('keydown', e => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return
+      const act = { KeyA: toggle, KeyZ: undo, KeyH: fold, Comma: () => step(-1), Period: () => step(1) }[e.code]
+      if (!act) return
+      e.preventDefault()
+      e.stopPropagation()
+      act()
+    }, true)
 
     const bar = $('.bar')
     bar.onpointerdown = e => {
-      if (e.target.closest('button')) return
+      if (e.target.closest('button, a')) return
       const r = host.getBoundingClientRect()
       const dx = e.clientX - r.left
       const dy = e.clientY - r.top
@@ -221,13 +347,13 @@
     window.addEventListener('resize', () => place(state.left, state.top))
 
     refresh()
-    place(state.left ?? innerWidth - 280, state.top ?? 16)
-    setInterval(auto, 400)
+    place(state.left ?? innerWidth - 250, state.top ?? 16)
+    setInterval(tick, 400)
   }
 
   function option(key, label, choices) {
     const buttons = choices.map(([value, text]) => `<button data-value="${value}">${text}</button>`).join('')
-    if (!label) return `<div class="seg wide" data-key="${key}">${buttons}</div>`
+    if (!label) return `<div class="seg" data-key="${key}">${buttons}</div>`
     return `<span>${label}</span><div class="seg" data-key="${key}">${buttons}</div>`
   }
 
@@ -236,11 +362,19 @@
       const key = b.parentNode.dataset.key
       b.classList.toggle('on', b.dataset.flag ? !!state[b.dataset.flag] : state[key] === b.dataset.value)
     })
+    // detail bars light up to the level picked
+    const levels = ['low', 'mid', 'high', 'max']
+    root.querySelectorAll('.bars button').forEach((b, i) => b.classList.toggle('lit', i <= levels.indexOf(state.detail)))
     panel.dataset.style = state.style
-    panel.classList.toggle('folded', state.folded)
+    panel.classList.toggle('folded', !!state.folded)
+    panel.classList.toggle('dark', !!state.dark)
+    $('.theme').innerHTML = state.dark ? ICON.sun : ICON.moon
+    $('.theme').title = state.dark ? 'Light mode' : 'Dark mode'
     panel.classList.toggle('gif', !!gif)
     if (gif) $('.frames b').textContent = `${gif.at + 1}/${gif.count}`
-    $('.fold').textContent = state.folded ? '+' : '–'
+    $('[data-key=bgturn] [data-value=pick]').textContent = bgPic ? 'Picked' : 'Pick'
+    $('.fold').innerHTML = state.folded ? ICON.open : ICON.min
+    requestAnimationFrame(() => place(state.left, state.top))
   }
 
   function place(x, y) {
@@ -265,37 +399,322 @@
     } catch {}
   }
 
-  async function useFile(file) {
-    if (!file || !file.type.startsWith('image/') || drawing) return
-    try {
-      gif = null
-      if (file.type === 'image/gif' && window.ImageDecoder) {
-        const dec = new ImageDecoder({ data: await file.arrayBuffer(), type: file.type })
-        await dec.tracks.ready
-        const count = dec.tracks.selectedTrack.frameCount
-        if (count > 1) gif = { dec, count, at: 0 }
-      }
-      if (gif) await showFrame(0)
-      else image = await createImageBitmap(file)
-    } catch {
-      return say("Couldn't read that image")
+  function fold() {
+    state.folded = !state.folded
+    save()
+    refresh()
+  }
+
+  const isUrl = s => /^(https?:\/\/\S+|data:image\/\S+)$/i.test(s)
+
+  async function loadUrl(url, hops = 0) {
+    if (drawing) return false
+    say('Loading…')
+    const blob = await grab(url)
+    if (!blob) {
+      say("Can't load that link, save it and drop the file in")
+      return false
     }
-    imageId++
+    if (/^text\//.test(blob.type) || (!blob.type && /^\s*</.test(await blob.slice(0, 64).text()))) {
+      const media = hops < 2 && pictureIn(await blob.text(), url)
+      if (media) return loadUrl(media, hops + 1)
+      say("That's a page, copy the image address instead")
+      return false
+    }
+    return useBlob(blob)
+  }
+
+  async function grab(url) {
+    try {
+      const r = await fetch(url)
+      if (r.ok) return await r.blob()
+    } catch {}
+    return helper(url)
+  }
+
+  // the extension's background script (or the userscript manager) can load pages this one can't
+  function helper(url) {
+    return new Promise(ok => {
+      const id = Math.random().toString(36).slice(2)
+      const done = blob => {
+        removeEventListener('message', listen)
+        clearTimeout(timer)
+        ok(blob)
+      }
+      const listen = e => {
+        const d = e.data
+        if (!d || d.autodraw !== 'got' || d.id !== id) return
+        done(d.ok ? new Blob([d.buf], { type: d.type || '' }) : null)
+      }
+      const timer = setTimeout(() => done(null), 15000)
+      addEventListener('message', listen)
+      postMessage({ autodraw: 'get', id, url }, location.origin)
+    })
+  }
+
+  // the gif on a share page, from its preview tags
+  function pictureIn(html, base) {
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const found = ['meta[property="og:image"]', 'meta[name="twitter:image"]', 'link[rel="image_src"]', 'meta[property="og:video"]']
+      .map(sel => doc.querySelector(sel))
+      .map(el => el && (el.getAttribute('content') || el.getAttribute('href')))
+      .filter(Boolean)
+      .map(u => new URL(u, base).href)
+    return found.find(u => /\.(gif|webp)(\?|$)/i.test(u)) || found[0]
+  }
+
+  // what the file really is, links don't always say
+  function sniff(buf) {
+    const b = new Uint8Array(buf, 0, Math.min(12, buf.byteLength))
+    const s = String.fromCharCode(...b)
+    if (s.startsWith('GIF8')) return 'image/gif'
+    if (s.startsWith('RIFF') && s.slice(8, 12) === 'WEBP') return 'image/webp'
+    if (b[0] === 0x89 && s.slice(1, 4) === 'PNG') return 'image/png'
+    if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg'
+    if (s.slice(4, 8) === 'ftyp') return 'video/mp4'
+    if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video/webm'
+    return ''
+  }
+
+  async function useBlob(blob) {
+    if (!blob || drawing) return
+    let next = null
+    let bmp
+    try {
+      const buf = await blob.arrayBuffer()
+      const type = sniff(buf) || blob.type
+      if (type.startsWith('video/')) next = await videoFrames(new Blob([buf], { type }))
+      else next = await imageFrames(buf, type)
+      bmp = next ? await next.frame(0) : await createImageBitmap(new Blob([buf], { type }))
+    } catch {
+      if (next) next.close()
+      say("Can't read that")
+      return false
+    }
+    if (next) next.first = bmp
+    await usePicture(bmp, next)
+    return true
+  }
+
+  async function usePicture(bmp, frames) {
+    if (drawing) return
+    if (gif) gif.close()
+    gif = frames
+    pictureId++
     view = { zoom: 1, x: 0, y: 0 }
     panel.classList.add('has')
-    $('.drop').title = 'Drag to move, scroll to resize'
     say('')
+    await setSource(bmp)
+  }
+
+  // words or emoji as a picture, as big as fits on the canvas
+  async function textPicture(text) {
+    const W = 1516
+    const H = 848
+    const c = new OffscreenCanvas(W, H)
+    const ctx = c.getContext('2d')
+    const font = size => `800 ${size}px "Segoe UI", "Arial Black", system-ui, sans-serif, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"`
+    const words = text.split(/\s+/)
+    let size = 420
+    let lines
+    for (; size > 16; size = Math.floor(size * 0.9)) {
+      ctx.font = font(size)
+      lines = []
+      let line = ''
+      for (const w of words) {
+        const next = line ? line + ' ' + w : w
+        if (line && ctx.measureText(next).width > W * 0.9) {
+          lines.push(line)
+          line = w
+        } else line = next
+      }
+      lines.push(line)
+      if (lines.length * size * 1.15 <= H * 0.85 && lines.every(l => ctx.measureText(l).width <= W * 0.9)) break
+    }
+    ctx.fillStyle = '#000'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const top = H / 2 - (lines.length - 1) * size * 1.15 / 2
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, top + i * size * 1.15))
+    return createImageBitmap(c)
+  }
+
+  // gifs, animated webp and apng, frame by frame. null for a still picture
+  async function imageFrames(buf, type) {
+    if (!window.ImageDecoder || !/gif|webp|png|avif/.test(type) || !await ImageDecoder.isTypeSupported(type)) return null
+    const dec = new ImageDecoder({ data: buf, type })
+    await dec.tracks.ready
+    // the frame count is only final once the whole file has been read
+    await dec.completed.catch(() => {})
+    const count = dec.tracks.selectedTrack ? dec.tracks.selectedTrack.frameCount : 1
+    if (count < 2) {
+      dec.close()
+      return null
+    }
+    return {
+      count, at: 0, synced: null,
+      async frame(i) {
+        const { image: f } = await dec.decode({ frameIndex: i })
+        try {
+          return await createImageBitmap(f)
+        } finally {
+          f.close()
+        }
+      },
+      close: () => dec.close()
+    }
+  }
+
+  // videos get 12 frames a second, up to 300
+  async function videoFrames(blob) {
+    const FPS = 12
+    const v = document.createElement('video')
+    v.muted = true
+    v.preload = 'auto'
+    v.src = URL.createObjectURL(blob)
+    await new Promise((ok, fail) => {
+      v.onloadeddata = ok
+      v.onerror = fail
+    })
+    const length = isFinite(v.duration) ? v.duration : 0
+    const count = Math.max(1, Math.min(300, Math.floor(length * FPS)))
+    return {
+      count, at: 0, synced: null,
+      async frame(i) {
+        await new Promise(ok => {
+          const done = () => { clearTimeout(timer); ok() }
+          const timer = setTimeout(done, 1500)
+          v.addEventListener('seeked', done, { once: true })
+          v.currentTime = Math.min(Math.max(0, length - 0.001), (i + 0.5) / FPS)
+        })
+        return createImageBitmap(v)
+      },
+      close() {
+        URL.revokeObjectURL(v.src)
+        v.removeAttribute('src')
+      }
+    }
+  }
+
+  async function showFrame(i) {
+    if (!gif || switching) return
+    switching = true
+    try {
+      const g = gif
+      const bmp = await g.frame(i)
+      if (g !== gif) return
+      gif.at = i
+      await setSource(bmp)
+    } catch {
+      say("Can't read that frame")
+    } finally {
+      switching = false
+    }
+  }
+
+  function step(by) {
+    if (!by || !gif || drawing) return
+    showFrame((gif.at + by + gif.count) % gif.count)
+  }
+
+  // which frame goes on this turn of an Animation game, -1 for the background turn.
+  // spread fits the whole thing into the turns there are, 1 / turn plays it frame by frame and loops
+  function gifFrame(s) {
+    const first = s.bgMode ? 1 : 0
+    const k = s.turnNum - first
+    if (k < 0) return -1
+    const total = Math.max(1, (s.turnMax || 1) - first)
+    if (state.timing === 'frame') return k % gif.count
+    return Math.min(gif.count - 1, Math.floor(k * gif.count / total))
+  }
+
+  async function setSource(bmp) {
+    source = bmp
+    await process()
+  }
+
+  async function process() {
+    if (!source) return
+    const from = source
+    const out = state.cut ? await cutout(from) : from
+    if (from !== source) return
+    image = out
+    refresh()
     replan()
   }
 
-  // gifs go one frame per turn, for Animation mode
-  async function showFrame(i) {
-    const frame = (await gif.dec.decode({ frameIndex: i })).image
-    image = await createImageBitmap(frame)
-    frame.close()
-    gif.at = i
-    imageId++
-    refresh()
+  async function runSearch(q, fresh) {
+    const page = q === search.q && !fresh ? search.page + 1 : 1
+    const list = $('.results')
+    panel.classList.add('searching')
+    list.innerHTML = '<p>Searching…</p>'
+    try {
+      const r = await fetch(`${SEARCH}?q=${encodeURIComponent(q)}&page=${page}&page_size=8&mature=false`)
+      if (r.status === 429) throw new Error('Too many searches, wait a bit')
+      if (!r.ok) throw new Error(page > 1 ? 'No more' : 'Search is down')
+      const { results } = await r.json()
+      if (!results.length) throw new Error(page > 1 ? 'No more' : 'Nothing found')
+      search.q = q
+      search.page = page
+      list.textContent = ''
+      for (const x of results) {
+        const b = document.createElement('button')
+        b.dataset.src = x.thumbnail || x.url
+        b.title = x.title || ''
+        const img = document.createElement('img')
+        img.src = b.dataset.src
+        img.loading = 'lazy'
+        img.alt = ''
+        b.append(img)
+        list.append(b)
+      }
+    } catch (e) {
+      search.q = ''
+      list.innerHTML = '<p></p>'
+      list.firstChild.textContent = e.message || 'Search failed'
+    }
+    const close = document.createElement('button')
+    close.className = 'close'
+    close.title = 'Close'
+    close.innerHTML = ICON.x
+    list.append(close)
+    return [...list.querySelectorAll('[data-src]')]
+  }
+
+  function closeResults() {
+    panel.classList.remove('searching')
+    $('.results').textContent = ''
+    search.q = ''
+  }
+
+  const promptOf = s => s.previous && typeof s.previous.data === 'string' ? s.previous.data.trim() : ''
+
+  // fills the search box with the prompt you got, unless you've typed something of your own.
+  // with prompt on it also looks it up and takes the first picture that loads
+  function usePrompt(s) {
+    if (promptTurn === s.turnNum) return
+    promptTurn = s.turnNum
+    const p = promptOf(s)
+    if (!p) return
+    const box = $('.find input')
+    if ((state.ask || !box.value || box.value === search.auto) && root.activeElement !== box) box.value = search.auto = p
+    if (state.ask && !drawing) findPrompt(p, s.turnNum)
+  }
+
+  async function findPrompt(p, n) {
+    fetching = true
+    try {
+      for (const b of (await runSearch(p, true)).slice(0, 3)) {
+        b.classList.add('on')
+        if (await loadUrl(b.dataset.src)) {
+          found = n
+          return
+        }
+        b.classList.remove('on')
+      }
+    } finally {
+      fetching = false
+    }
   }
 
   function canvasSize() {
@@ -306,13 +725,14 @@
   function replan() {
     if (!image) return
     current = null
-    $('.info span').textContent = 'Working...'
+    $('.info').textContent = '…'
     clearTimeout(planTimer)
     planTimer = setTimeout(build, 120)
   }
 
   function build() {
     clearTimeout(planTimer)
+    if (!image) return
     current = plan(image, ...canvasSize())
     const c = $('.drop canvas')
     c.width = PREVIEW
@@ -320,11 +740,16 @@
     const ctx = c.getContext('2d')
     ctx.fillStyle = '#fff'
     ctx.fillRect(0, 0, c.width, c.height)
+    if (state.over && state.style !== 'outline') {
+      ctx.fillStyle = '#e4e1ea'
+      for (let y = 0; y < c.height; y += 8) for (let x = (y / 8 % 2) * 8; x < c.width; x += 16) ctx.fillRect(x, y, 8, 8)
+    }
     for (const step of current.steps) paint(ctx, step, c.width / current.width)
 
     const { colors, lines, steps } = current
     const secs = Math.ceil(pace(steps).reduce((a, b) => a + b, 0) / 1000)
-    $('.info span').textContent = [colors && `${colors} colors`, lines && `${lines} lines`, `about ${secs}s`].filter(Boolean).join(' · ')
+    $('.info').textContent = `~${secs}s`
+    $('.info').title = [colors && `${colors} colors`, lines && `${lines} lines`].filter(Boolean).join(', ')
   }
 
   // quick stand-in for the preview while the image is being dragged around
@@ -372,15 +797,34 @@
     return weights.map(w => Math.max(GAP, Math.min(5000, total * w / sum * (0.6 + Math.random() * 0.8))))
   }
 
-  // draws once per turn and image, as soon as the game's Done button is unlocked
-  function auto() {
+  // runs a few times a second: keeps gif frames in step with Animation turns, fills in the
+  // prompt, and draws once per turn and image when Auto is on
+  function tick() {
     const canvas = gameCanvas()
+    const s = canvas && screen(canvas)
+    if (s) usePrompt(s)
     if (canvas && current && !drawing && current.pen !== penOnly()) replan()
+
+    const animated = !!(gif && s && s.animate)
+    if (animated && !drawing && !switching && gif.synced !== s.turnNum) {
+      gif.synced = s.turnNum
+      const f = gifFrame(s)
+      if (f >= 0 && f !== gif.at) return void showFrame(f)
+    }
+
+    panel.classList.toggle('can-undo', !drawing && !!done && done.turn === turn && done.ids.length > 0 && !!canvas)
+
+    if (!state.auto || drawing || switching || fetching || !canvas || turn + ':' + pictureId === autoKey) return
     // the last turn's canvas stays up for a moment after the turn changes
-    if (!state.auto || drawing || !image || !canvas || canvas === stale || turn + ':' + imageId === autoKey) return
-    const screen = props(canvas, 'turnNum')
-    if (screen && screen.turnNum !== turn) return
-    if (!props(canvas, 'setData') && doneLocked()) return say('Tap the canvas to start')
+    if (s ? s.turnNum !== turn : canvas === stale) return
+    if (s && s.animate && s.bgMode && s.turnNum === 0) {
+      autoKey = turn + ':' + pictureId
+      const bg = state.bgturn === 'pick' ? bgPic : state.bgturn === 'same' ? (gif ? gif.first : image) : null
+      return bg ? draw(bg) : say('Background turn, skipped')
+    }
+    if (state.ask && s && promptOf(s) && found !== s.turnNum) return
+    if (!image) return
+    if (!s && doneLocked()) return say('Tap the canvas')
     draw()
   }
 
@@ -418,61 +862,180 @@
       : [1, strokeId++, [step.hex, step.size, 10], ...step.pts.map((p, i) => i < 2 ? p : p - step.pts[i - 2])]
   }
 
-  async function draw() {
-    if (!image) return say('Pick an image first')
+  function progress(done, total) {
+    const go = $('.go')
+    go.querySelector('i').style.width = total ? done / total * 100 + '%' : '0'
+    go.querySelector('span').textContent = !total ? 'Draw' : undoing ? `Undo  ${done}/${total}` : paused ? 'Resume' : `Pause  ${done}/${total}`
+    $('.mini').textContent = !total ? 'Draw' : paused ? 'Paused' : `${Math.round(done / total * 100)}%`
+  }
+
+  function toggle() {
+    if (!drawing) return draw()
+    if (undoing) return void (drawing = false)
+    paused = !paused
+    panel.classList.toggle('paused', paused)
+    progress(at, total)
+  }
+
+  // img draws something other than the picture on show, the background turn's picture
+  async function draw(img) {
+    if (!image && !img) return say('No image yet')
+    if (switching) return
     const canvas = gameCanvas()
-    if (!canvas) return say("Wait until it's your turn to draw")
-    if (!socket || socket.readyState !== 1) return say('Not connected to the game, try reloading')
+    if (!canvas) return say('Not your turn')
+    if (!socket || socket.readyState !== 1) return say('Not connected, reload the page')
 
     // strokes go into the game's own list too, so it shows them like ones you drew and
     // unlocks Done. if that list ever moves, paint over the canvas like V1 did
     const game = props(canvas, 'setData')
     if (!game && doneLocked() && !warned) {
       warned = true
-      return say('Tap the canvas once first so Done unlocks, or hit Draw again')
+      return say('Tap the canvas once, then draw')
     }
     warned = false
 
-    if (!current || current.width !== canvas.width || current.height !== canvas.height || current.pen !== penOnly()) build()
-
-    const { steps } = current
+    let steps
+    if (img) {
+      const keep = view
+      view = { zoom: 1, x: 0, y: 0 }
+      steps = plan(img, canvas.width, canvas.height).steps
+      view = keep
+    } else {
+      if (!current || current.width !== canvas.width || current.height !== canvas.height || current.pen !== penOnly()) build()
+      steps = current.steps
+    }
     const waits = pace(steps)
     const ctx = canvas.getContext('2d')
     const t = turn
     const started = Date.now()
     let error = ''
     drawing = true
-    autoKey = t + ':' + imageId
+    paused = false
+    total = steps.length
+    autoKey = t + ':' + pictureId
+    if (!done || done.turn !== t) done = { turn: t, ids: [] }
     say('')
     panel.classList.add('busy')
+    panel.classList.remove('can-undo')
 
-    for (let i = 0; i < steps.length; i++) {
+    for (at = 0; at < steps.length; at++) {
+      while (paused && drawing && turn === t) await sleep(100)
       if (!drawing) error = 'Stopped'
-      else if (turn !== t || !canvas.isConnected) error = 'Round ended'
-      else if (socket.readyState !== 1) error = 'Lost connection to the game'
+      else if (turn !== t || !canvas.isConnected) error = 'Round over'
+      else if (socket.readyState !== 1) error = 'Lost connection'
       if (error) break
 
-      const v = stroke(steps[i])
+      const v = stroke(steps[at])
       socket.send(prefix + JSON.stringify({ t, d: 1, v }) + ']')
+      done.ids.push(v[1])
       if (game) game.setData(data => [...data, v])
-      else paint(ctx, steps[i])
+      else paint(ctx, steps[at])
 
-      $('.go i').style.width = (i + 1) / steps.length * 100 + '%'
-      $('.go span').textContent = `Stop  ${i + 1}/${steps.length}`
-      for (const end = Date.now() + waits[i]; drawing && Date.now() < end;) await sleep(Math.min(100, end - Date.now()))
+      progress(at + 1, steps.length)
+      for (const end = Date.now() + waits[at]; drawing && !paused && Date.now() < end;) await sleep(Math.min(100, end - Date.now()))
     }
 
-    drawing = false
-    panel.classList.remove('busy')
-    $('.go i').style.width = '0'
-    $('.go span').textContent = 'Draw'
-    say(error || `Drawn in ${Math.round((Date.now() - started) / 1000)}s`)
+    drawing = paused = false
+    panel.classList.remove('busy', 'paused')
+    progress(0, 0)
+    say(error || `Done in ${Math.round((Date.now() - started) / 1000)}s`)
+  }
 
-    if (gif && !error) {
-      await showFrame((gif.at + 1) % gif.count)
-      autoKey = turn + ':' + imageId
-      replan()
+  // takes back what autodraw drew this turn, newest stroke first. the game undoes one stroke per packet
+  async function undo() {
+    const canvas = gameCanvas()
+    const game = canvas && props(canvas, 'setData')
+    if (drawing || !done || done.turn !== turn || !done.ids.length || !canvas) return
+    if (!game) return say("Can't undo here")
+    const t = turn
+    const ids = done.ids
+    const count = ids.length
+    let error = ''
+    drawing = undoing = true
+    total = count
+    panel.classList.add('busy', 'undoing')
+    panel.classList.remove('can-undo')
+    while (ids.length) {
+      if (!drawing) error = 'Stopped'
+      else if (turn !== t || !canvas.isConnected) error = 'Round over'
+      else if (socket.readyState !== 1) error = 'Lost connection'
+      if (error) break
+      const id = ids.pop()
+      socket.send(prefix + JSON.stringify({ t, d: 2, v: id }) + ']')
+      game.setData(data => data.filter(x => x[1] !== id))
+      progress(count - ids.length, count)
+      await sleep(GAP)
     }
+    drawing = undoing = false
+    panel.classList.remove('busy', 'undoing')
+    progress(0, 0)
+    say(error || 'Undone')
+  }
+
+  // takes away a plain background: whatever touches the edge of the picture and is close
+  // to the most common edge color. works on a smaller copy, the drawing grid is coarse anyway
+  async function cutout(bmp) {
+    const k = Math.min(1, 900 / Math.max(bmp.width, bmp.height))
+    const w = Math.max(1, Math.round(bmp.width * k))
+    const h = Math.max(1, Math.round(bmp.height * k))
+    const c = new OffscreenCanvas(w, h)
+    const ctx = c.getContext('2d', { willReadFrequently: true })
+    ctx.drawImage(bmp, 0, 0, w, h)
+    const img = ctx.getImageData(0, 0, w, h)
+    const d = img.data
+
+    const border = []
+    for (let x = 0; x < w; x++) border.push(x, (h - 1) * w + x)
+    for (let y = 1; y < h - 1; y++) border.push(y * w, y * w + w - 1)
+    const bucket = i => (d[i] >> 4) << 8 | (d[i + 1] >> 4) << 4 | d[i + 2] >> 4
+    const counts = new Map()
+    for (const p of border) {
+      if (d[p * 4 + 3] < 128) continue
+      const b = bucket(p * 4)
+      counts.set(b, (counts.get(b) || 0) + 1)
+    }
+    // already see-through around the edges, nothing to cut
+    if (!counts.size) return bmp
+    const main = [...counts].sort((a, b) => b[1] - a[1])[0][0]
+    let r = 0
+    let g = 0
+    let b = 0
+    let n = 0
+    for (const p of border) {
+      if (d[p * 4 + 3] < 128 || bucket(p * 4) !== main) continue
+      r += d[p * 4]
+      g += d[p * 4 + 1]
+      b += d[p * 4 + 2]
+      n++
+    }
+    r /= n
+    g /= n
+    b /= n
+    const near = p => d[p * 4 + 3] < 128 || (d[p * 4] - r) ** 2 + (d[p * 4 + 1] - g) ** 2 + (d[p * 4 + 2] - b) ** 2 < 2300
+
+    const done = new Uint8Array(w * h)
+    const queue = new Int32Array(w * h)
+    let head = 0
+    let tail = 0
+    const push = p => {
+      if (done[p] || !near(p)) return
+      done[p] = 1
+      queue[tail++] = p
+    }
+    for (const p of border) push(p)
+    while (head < tail) {
+      const p = queue[head++]
+      d[p * 4 + 3] = 0
+      const x = p % w
+      if (x > 0) push(p - 1)
+      if (x < w - 1) push(p + 1)
+      if (p >= w) push(p - w)
+      if (p < w * (h - 1)) push(p + w)
+    }
+    // the background was the whole picture, keep it as it was
+    if (tail > w * h * 0.97) return bmp
+    ctx.putImageData(img, 0, 0)
+    return createImageBitmap(c)
   }
 
   // where the image lands on a cols x rows canvas
@@ -1182,63 +1745,115 @@
 
   const CSS = `
     :host { all: initial; position: fixed; z-index: 2147483647; }
+    * { box-sizing: border-box; }
     .panel {
-      width: 248px; background: #fffdf6; color: #1f1d1b;
-      border: 2px solid #1f1d1b; box-shadow: 4px 4px 0 #1f1d1b;
-      font: 13px/1.35 system-ui, "Segoe UI", sans-serif;
+      --paper: #fbf8f0; --ink: #1d1b18; --soft: #8d867a; --rule: #e2dbcc; --mark: #ffe15a; --on: #1d1b18; --well: #fff; --shade: #1d1b18;
+      width: 226px; background: var(--paper); color: var(--ink);
+      border: 2px solid var(--ink); border-radius: 3px; box-shadow: 3px 4px 0 var(--shade);
+      font: 12px/1.3 "Segoe UI", system-ui, sans-serif;
     }
-    .bar {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 5px 5px 5px 10px; border-bottom: 2px solid #1f1d1b;
-      cursor: grab; user-select: none; touch-action: none;
-    }
-    .bar b { font-size: 14px; }
-    .fold { all: unset; width: 22px; height: 22px; line-height: 22px; text-align: center; font-weight: 700; cursor: pointer; }
-    .fold:hover { background: #1f1d1b; color: #fffdf6; }
-    .folded .bar { border-bottom: 0; }
+    .panel.dark { --paper: #211f1b; --ink: #f1ece2; --soft: #958d7f; --rule: #3e3a32; --mark: #f2cd3a; --well: #2b2823; --shade: #000; }
+    button { font: inherit; color: inherit; }
+    svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .icon { all: unset; display: grid; place-items: center; width: 22px; height: 22px; color: var(--soft); cursor: pointer; }
+    .icon:hover { color: var(--ink); }
+    mark { background: linear-gradient(transparent 30%, var(--mark) 30%, var(--mark) 88%, transparent 88%); color: var(--on); padding: 0 1px; }
+
+    .bar { display: flex; align-items: center; gap: 1px; padding: 5px 5px 5px 9px; cursor: grab; user-select: none; touch-action: none; }
+    .bar b { font-size: 14px; font-weight: 800; letter-spacing: -.2px; }
+    .ver { flex: 1; margin-left: 5px; color: var(--soft); font-size: 10px; font-weight: 600; }
+    .busy .bar b mark { animation: blink 1s steps(2) infinite; }
+    @keyframes blink { 50% { background: none; } }
+    .mini { all: unset; display: none; padding: 1px 8px; margin-right: 3px; background: var(--ink); color: var(--paper); font-weight: 700; cursor: pointer; }
+    .folded.has .mini { display: block; }
     .folded .body { display: none; }
-    .body { padding: 10px; }
+    .body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 2px 9px 9px; }
+
+    .stage { position: relative; }
     .drop {
       display: grid; place-items: center; aspect-ratio: 1516 / 848;
-      border: 2px dashed #b4ab9c; background: #f3eee3; color: #6b6458;
-      text-align: center; cursor: pointer; overflow: hidden; touch-action: none;
+      border: 2px dashed var(--soft); background: var(--well); color: var(--soft);
+      cursor: pointer; overflow: hidden; touch-action: none;
     }
-    .drop:hover, .drop.over { border-color: #1f1d1b; color: #1f1d1b; }
+    .drop span { display: grid; justify-items: center; gap: 4px; font-size: 11px; }
+    .drop span svg { width: 22px; height: 22px; stroke-width: 1.6; }
+    .drop:hover, .drop.over { border-color: var(--ink); color: var(--ink); }
     .drop canvas { display: none; width: 100%; height: 100%; }
-    .has .drop { border-style: solid; border-color: #1f1d1b; cursor: grab; }
+    .has .drop { border: 2px solid var(--ink); cursor: grab; }
     .has .drop canvas { display: block; }
     .has .drop span { display: none; }
-    .info { display: flex; justify-content: space-between; min-height: 17px; margin: 5px 0 10px; font-size: 12px; color: #6b6458; }
-    .frames { display: none; color: #1f1d1b; user-select: none; }
-    .gif .frames { display: flex; gap: 3px; }
-    .frames button { all: unset; width: 16px; text-align: center; font-weight: 700; cursor: pointer; }
-    .frames button:hover { background: #1f1d1b; color: #fffdf6; }
-    .opts { display: grid; grid-template-columns: 48px 1fr; gap: 6px 8px; align-items: center; margin-bottom: 12px; }
-    .seg { display: flex; }
-    .wide { grid-column: 1 / -1; }
-    .seg button, .links a {
-      all: unset; flex: 1; padding: 3px 0; text-align: center; font-size: 12px;
-      border: 1.5px solid #1f1d1b; margin-left: -1.5px; cursor: pointer;
-    }
-    .seg button:first-child, .links a:first-child { margin-left: 0; }
-    .seg button:hover, .links a:hover { background: #ebe4d5; }
-    .links { display: flex; margin-top: 10px; }
-    .seg button.on { background: #1f1d1b; color: #fffdf6; }
-    .busy .seg { opacity: .45; pointer-events: none; }
+    .clear, .frames, .info { position: absolute; display: none; }
+    .has .clear, .has .info, .gif .frames { display: flex; }
+    .clear { top: 5px; right: 5px; width: 18px; height: 18px; background: var(--paper); color: var(--ink); border: 1.5px solid var(--ink); }
+    .clear svg { width: 11px; height: 11px; stroke-width: 2.5; }
+    .info, .frames { bottom: 5px; height: 18px; align-items: center; padding: 0 5px; background: var(--paper); border: 1.5px solid var(--ink); font-size: 10.5px; font-weight: 600; }
+    .info { left: 5px; pointer-events: none; }
+    .info:empty { display: none; }
+    .frames { right: 5px; gap: 1px; padding: 0; user-select: none; }
+    .frames b { min-width: 30px; text-align: center; }
+    .frames button { all: unset; width: 14px; text-align: center; font-weight: 800; cursor: pointer; }
+    .frames button:hover { background: var(--mark); color: var(--on); }
+
+    .find { display: flex; align-items: center; border-bottom: 2px solid var(--ink); }
+    .find input { all: unset; flex: 1; min-width: 0; padding: 3px 1px; font-size: 12px; color: var(--ink); }
+    .find input::placeholder { color: var(--soft); }
+    .results { display: none; grid-template-columns: repeat(4, 1fr); gap: 4px; position: relative; }
+    .searching .results { display: grid; }
+    .results button { all: unset; aspect-ratio: 1; background: var(--well); border: 1.5px solid var(--ink); overflow: hidden; cursor: pointer; }
+    .results button:hover, .results button.on { box-shadow: 0 0 0 3px var(--mark); }
+    .results img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .results p { grid-column: 1 / -1; margin: 0; color: var(--soft); }
+    .results .close { position: absolute; top: -7px; right: -7px; width: 16px; height: 16px; aspect-ratio: auto; display: grid; place-items: center; border-radius: 50%; background: var(--ink); color: var(--paper); border: 0; box-shadow: none; }
+    .results .close svg { width: 9px; height: 9px; stroke-width: 3; }
+
+    .seg { display: flex; justify-content: space-between; }
+    .seg button { all: unset; padding: 1px 2px; font-size: 12px; color: var(--soft); cursor: pointer; white-space: nowrap; }
+    .seg button:hover { color: var(--ink); }
+    .seg button.on { color: var(--on); font-weight: 700; background: linear-gradient(transparent 35%, var(--mark) 35%, var(--mark) 90%, transparent 90%); }
+    .dark mark, .dark .seg button.on { background: var(--mark); border-radius: 2px; padding: 0 3px; }
+    .dark .bars button.on { background: none; padding: 0; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .row .flags { flex: 1; justify-content: flex-end; gap: 6px; }
+    .bars { gap: 3px; align-items: flex-end; height: 16px; }
+    .bars button { width: 6px; height: 100%; padding: 0; display: flex; align-items: flex-end; background: none !important; }
+    .bars i { display: block; width: 100%; background: var(--rule); }
+    .bars button:nth-child(1) i { height: 35%; }
+    .bars button:nth-child(2) i { height: 55%; }
+    .bars button:nth-child(3) i { height: 78%; }
+    .bars button:nth-child(4) i { height: 100%; }
+    .bars button.lit i { background: var(--ink); }
+    .bars button:hover i { background: var(--soft); }
+    .busy .seg, .busy .find, .busy .results { opacity: .4; pointer-events: none; }
     .panel:not([data-style=exact]) [data-key=colors],
     .panel:not([data-style=exact], [data-style=pixel]) [data-flag=dither],
     .panel[data-style=outline] [data-flag=over] { opacity: .35; pointer-events: none; }
+
+    .more { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 5px 6px; align-items: center; padding-top: 7px; border-top: 1.5px dashed var(--rule); }
+    .more > span { color: var(--soft); font-size: 11px; }
+    .more .seg { justify-content: flex-start; gap: 10px; }
+
+    .act { display: flex; gap: 5px; }
     .go {
-      all: unset; position: relative; box-sizing: border-box; display: block; width: 100%;
-      padding: 8px; text-align: center; font-weight: 700; white-space: pre;
-      background: #1f1d1b; color: #fffdf6; cursor: pointer; overflow: hidden;
+      all: unset; position: relative; flex: 1; padding: 7px; overflow: hidden;
+      text-align: center; font-weight: 800; font-size: 13px; letter-spacing: .3px; white-space: pre;
+      background: var(--ink); color: var(--paper); cursor: pointer;
     }
-    .go:hover { background: #3a3631; }
     .go:active { transform: translate(1px, 1px); }
-    .go i { position: absolute; top: 0; bottom: 0; left: 0; width: 0; background: #d9532c; transition: width .15s linear; }
-    .go span { position: relative; }
-    .msg { margin-top: 8px; font-size: 12px; }
+    .go i { position: absolute; left: 0; bottom: 0; height: 4px; width: 0; background: var(--mark); transition: width .15s linear; }
+    .paused .go { background: var(--mark); color: var(--on); }
+    .stop { display: none; width: 31px; height: auto; border: 2px solid var(--ink); color: var(--ink); }
+    .stop:hover { background: var(--mark); color: var(--on); }
+    .busy .stop { display: grid; }
+    .undo { display: none; width: 31px; height: auto; border: 2px solid var(--ink); color: var(--ink); }
+    .undo:hover { background: var(--mark); color: var(--on); }
+    .can-undo .undo { display: grid; }
+    .undoing .go { background: var(--paper); color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+    .find .text svg { width: 16px; height: 16px; }
+    .msg { font-size: 11px; color: var(--soft); }
     .msg:empty { display: none; }
+    .links { display: flex; gap: 5px; }
+    .links a { flex: 1 1 auto; padding: 3px 6px; text-align: center; font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--ink); text-decoration: none; border: 1.5px solid var(--ink); }
+    .links a:hover { background: var(--mark); color: var(--on); }
   `
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount)
