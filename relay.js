@@ -1,5 +1,7 @@
 // content.js runs in the page and can't reach the extension, this passes its link requests
 // to background.js and the answers back
+document.documentElement.dataset.autodraw = 'ext'
+
 window.addEventListener('message', async e => {
   const d = e.data
   if (e.source !== window || !d || d.autodraw !== 'get') return

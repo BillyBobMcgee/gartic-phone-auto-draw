@@ -6,6 +6,15 @@
 - Faster sending that backs off when packets get dropped (check in a live game)
 - A queue of pictures, one per turn
 
+# Done in 3.1
+
+- Selfie: take a picture with the webcam and draw it
+- New styles: Scribble, Dots, Mosaic
+- Move: a still picture slides, bounces, zooms, spins or shakes across Animation turns
+- Text types itself out across Animation turns
+- Portuguese and Spanish, follows the game's language
+- Asks for a rating once, after it's been useful for a while
+
 # Done in V3
 
 - Image search, prefilled with the prompt you got
@@ -18,7 +27,7 @@
 - Videos (mp4, webm), animated WebP and PNG
 - Pause and resume
 - Cut bg
-- New panel, smaller, settings behind the gear
+- New panel, light and dark mode
 - Hotkeys
 - Greasy Fork userscript, built from the same code
 
